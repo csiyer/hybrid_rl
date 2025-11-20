@@ -5,14 +5,14 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+from scipy.stats import ttest_1samp
 from scipy.spatial.distance import cdist
-from sklearn.model_selection import cross_val_score, KFold, cross_val_predict
+from sklearn.model_selection import cross_val_score, LeaveOneGroupOut, cross_val_predict
 from sklearn.linear_model import LogisticRegression
 from tqdm import tqdm
 
 bids_dir = '/Volumes/shohamy-locker/chris/hybrid_mri_bids'
 nibs_dir = f'{bids_dir}/derivatives/nibetaseries'
-
 
 sub_conversion = pd.read_csv('./data/n31_subject_list.txt')
 beh = pd.read_csv('./data/hybrid_data.csv')
@@ -26,22 +26,29 @@ def get_beh_data(sub_num):
     return beh[(beh.Sub==orig_sub_num) & (~pd.isna(beh.RT))].reset_index()
 
 
-def get_all_roi_patterns(roi):
-    with open(f"{bids_dir}/derivatives/nibetaseries/{roi}_patterns.pkl", "rb") as f:
+def get_all_roi_patterns(roi, dir=f"{bids_dir}/derivatives/nibetaseries"):
+    with open(f"{dir}/{roi}_patterns_fsl.pkl", "rb") as f:
         out = pickle.load(f)
     return out
 
 
-def get_corr_matrix(all_patterns, sub_num, trial_type):
+def compute_corrs(all_patterns, sub_num, trial_type, fisher_z=False, flatten = False):
     # correlate trials of type tt1 with trials of type tt2
     if trial_type == 'choice' or trial_type == 'fb':
         patterns = all_patterns[sub_num][trial_type]
-        return np.corrcoef(patterns)
-    else: # correlate retrieval choice w encoding feedback
+        corrs = np.corrcoef(patterns)
+    else: # correlate encoding feedback w each retrieval choice
         n_trials = all_patterns[sub_num]['choice'].shape[0]
-        patterns_choice = all_patterns[sub_num]['choice']
         patterns_fb = all_patterns[sub_num]['fb']
-        return np.corrcoef(patterns_choice, patterns_fb)[:n_trials, n_trials:]
+        patterns_choice = all_patterns[sub_num]['choice']
+        corrs = np.corrcoef(patterns_fb, patterns_choice)[:n_trials, n_trials:]
+    if flatten:
+        i,j = np.triu_indices_from(corrs,k=1)
+        corrs = corrs[i,j]
+        if fisher_z:
+            corrs = np.arctanh(corrs)
+        return i,j,corrs
+    return corrs
 
 
 def get_dist_matrix(all_patterns, sub_num, trial_type):
@@ -59,181 +66,20 @@ def decode_reward(patterns, trial_type='fb'):
     for sub in range(1,32):
         sub_patterns = patterns[sub][trial_type]
         beh_data = get_beh_data(sub)
+        runs = beh_data.Run.values
         if trial_type == 'fb':
             rewards = beh_data.Outcome.values.astype(str)
         elif trial_type == 'choice':
             rewards = beh_data[beh_data.OldT==1].ObjPP.values.astype(str)
+            runs = runs[beh_data.OldT==1]
             sub_patterns = sub_patterns[beh_data.OldT==1]
         
-        model=LogisticRegression(max_iter=500)
-        cv = KFold(n_splits=10, shuffle=True, random_state=42)
-        scores = cross_val_score(model, sub_patterns, rewards, cv=cv, scoring='accuracy')
+        model=LogisticRegression(max_iter=1000)
+        cv = LeaveOneGroupOut()
+        scores = cross_val_score(model, sub_patterns, rewards, cv=cv, groups=runs, scoring='accuracy')
         acc.append(np.mean(scores))
     return acc
 
-######## for permutation testing
-
-def get_encoding_retrieval_indices(sub_num, only_unlucky=False, return_values=False, return_runs=False):
-    """
-    find retrieval trials and their corresponding encoding trials
-    exclude pairs with encoding trials having no response
-    """
-    beh_data = get_beh_data(sub_num)
-    encoding_indices, retrieval_indices, value, run = [],[],[],[]
-    for i in range(len(beh_data)):
-        if beh_data.OldT.iloc[i] == 1:
-            enc_trial = beh_data.index[beh_data.Trial == beh_data.encTrialNum.iloc[i]] # idx of row whose Trial is the encTrialNum of retrieval trial
-            if len(enc_trial) == 1: # this rules out instances when the encoding trial was invalid (no response) and is therefore absent in beh_data
-                if not only_unlucky or beh_data.Q_diff.iloc[i] < 0: # either including all trials, or if not, just the unlucky retrieval choices
-                    encoding_indices.append(enc_trial[0])
-                    retrieval_indices.append(i)
-                    value.append(beh_data.ObjPP.iloc[i])
-                    run.append(beh_data.Run.iloc[i])
-    if return_values and return_runs:
-        return np.array(encoding_indices), np.array(retrieval_indices), np.array(value), np.array(run)
-    elif return_values:
-        return np.array(encoding_indices), np.array(retrieval_indices), np.array(value)
-    return np.array(encoding_indices), np.array(retrieval_indices)
-
-
-
-import numpy as np
-
-def permute_retrieval_indices(encoding_idx, retrieval_idx, values_to_match=None, min_sep=10, max_attempts=100):
-    """
-    Permute retrieval_idx while matching value pairings, enforcing a minimum separation of 10 trials.
-    """
-    if values_to_match is None:
-        values_to_match = np.zeros_like(retrieval_idx)
-    permuted = np.empty_like(retrieval_idx)
-    for val in np.unique(values_to_match):
-        idxs = np.nonzero(values_to_match == val)[0]
-        if len(idxs) <= 1:
-            print(f"Warning: only 1 datapoint for value group during permutation!")
-        # try several times until distance condition is met
-        for _ in range(max_attempts):
-            shuffled = np.random.permutation(retrieval_idx[idxs])
-            # check minimum distance constraint
-            too_close = np.abs(shuffled - encoding_idx[idxs]) < min_sep
-            if not np.any(too_close):
-                permuted[idxs] = shuffled
-                break
-        else:
-            raise ValueError(f"Could not satisfy permutation tests in {max_attempts} attempts.")
-    return permuted
-
-from sklearn.metrics.pairwise import cosine_similarity
-def rsa_value_models(patterns, trial_type, n_perm=1000):
-    """Compute within-value correlation and compare to null from within-subject permutation, 
-    return group mean and null dist. Permutes trial labels, only across-run correlations included."""
-
-    subj_data = []  # store neural RDM, model values, and info for permutations
-    group_corrs = []  # Fisher z-transformed Spearman rho per subject
-
-    for subj in range(1, 32):
-        beh_data = get_beh_data(subj)
-        if trial_type == 'fb':
-            mask = beh_data.OldT == 0
-            vals = beh_data[mask].Outcome.values
-        elif trial_type == 'choice':
-            mask = beh_data.OldT == 1
-            vals = beh_data[mask].ObjPP.values
-        elif trial_type == 'choice_new':
-            trial_type = 'choice'
-            mask = beh_data.OldT == 0
-            vals = beh_data[mask].Outcome.values
-        runs = beh_data.Run.values[mask]
-
-        X = patterns[subj][trial_type][mask]
-        triu_idx = np.triu_indices(len(X), k=1)
-        across_run_mask = runs[triu_idx[0]] != runs[triu_idx[1]]
-
-        # neural RDM (pairwise dissimilarities)
-        neural_rdm_upper = (1 - np.corrcoef(X, rowvar=True))[triu_idx][across_run_mask]
-        # compute model RDM (pairwise differences)
-        model_rdm_upper = np.abs(vals[:, None] - vals[None, :])[triu_idx][across_run_mask]
-
-        r = np.corrcoef(neural_rdm_upper, model_rdm_upper)[0, 1]
-        group_corrs.append(np.arctanh(r))  # Fisher z-transform
-        subj_data.append((neural_rdm_upper, vals, triu_idx, across_run_mask))
-
-    # null distribution via trial-label permutation
-    group_null = []
-    for _ in tqdm(range(n_perm)):
-        subj_nulls = []
-        for neural_rdm_upper, vals, triu_idx, across_run_mask in subj_data:
-            # permute value labels and recompute model RDM
-            vals_perm = np.random.permutation(vals)
-            model_rdm_perm = np.abs(vals_perm[:, None] - vals_perm[None, :])[triu_idx][across_run_mask]
-            r_perm = np.corrcoef(neural_rdm_upper, model_rdm_perm)[0, 1]
-            subj_nulls.append(np.arctanh(r_perm))
-
-        # now we need to boostrap (sample with replacement) the subject null values to account for subject variability
-        # subj_nulls = np.random.choice(subj_nulls, replace=True)
-        group_null.append(np.mean(subj_nulls))  # group-level mean of the boostrapped sample
-
-    print(f"Permutation test p = {np.mean(group_null > np.mean(group_corrs))}")
-    return group_corrs, group_null
-
-
-def ers_model(patterns, trial_type='fb_to_choice', n_perm=1000):
-    """fb to choice ers helper"""
-    group_ers = []
-    subj_data = []
-    for subj in range(1,32):
-        corr_matrix = get_corr_matrix(patterns, subj, trial_type)
-        encoding_indices, retrieval_indices, values = get_encoding_retrieval_indices(subj, return_values=True)
-        trial_ers_z = np.arctanh(corr_matrix[retrieval_indices, encoding_indices])
-        group_ers.append(np.mean(trial_ers_z))
-        subj_data.append((corr_matrix, encoding_indices, retrieval_indices, values))
-    
-    group_null = []
-    for _ in tqdm(range(n_perm)):
-        subj_nulls = []
-        for corr_matrix, encoding_indices, retrieval_indices, values in subj_data:
-            permuted_retrieval = permute_retrieval_indices(encoding_indices, retrieval_indices,
-                                                            values_to_match = values, min_sep=10)
-            perm_ers_z = np.arctanh(corr_matrix[permuted_retrieval, encoding_indices])
-            subj_nulls.append(np.mean(perm_ers_z))
-        # now we need to boostrap (sample with replacement) the subject null values to account for subject variability
-        # subj_nulls = np.random.choice(subj_nulls, replace=True)
-        group_null.append(np.mean(subj_nulls))  # group-level mean of the boostrapped sample
-
-    print(f'Permutation test p = {np.mean( group_null > np.mean(group_ers) )}')
-    return group_ers, group_null
-
-
-def ers_kernel(patterns, trial_type='fb_to_choice'):
-    enc_to_ret,ret_to_enc = [],[] 
-    for sub_num in range(1,32):
-        sub_enc_to_ret,sub_ret_to_enc = [],[] 
-        beh_data = get_beh_data(sub_num)
-        corr_matrix = get_corr_matrix(patterns, sub_num, trial_type)
-        encoding_indices,retrieval_indices = get_encoding_retrieval_indices(sub_num)
-
-        for enc_idx,ret_idx in zip(encoding_indices, retrieval_indices):
-            enc_window_vals = np.repeat(np.nan, 11) # 5 trials before encoding and 5 trials after
-            for i,step in enumerate(range(-5,6)):
-                enc_idx_to_check = enc_idx + step
-                # make sure it's a valid trial and control to be not crossing a reversal
-                if 0 < enc_idx_to_check < len(beh_data) and beh_data.LuckyDeck.iloc[enc_idx_to_check] == beh_data.LuckyDeck.iloc[enc_idx]:
-                    # if beh_data.Outcome.iloc[enc_idx_to_check] == beh_data.Outcome.iloc[ret_idx]:
-                    enc_window_vals[i] = corr_matrix[ret_idx, enc_idx_to_check]
-            sub_enc_to_ret.append(enc_window_vals)
-
-            ret_window_vals = np.repeat(np.nan, 11) 
-            for i,step in enumerate(range(-5,6)): 
-                ret_idx_to_check = ret_idx + step
-                if 0 < ret_idx_to_check < len(beh_data) and beh_data.LuckyDeck.iloc[ret_idx_to_check] == beh_data.LuckyDeck.iloc[ret_idx]: 
-                    # if beh_data.ObjPP.iloc[ret_idx_to_check] == beh_data.ObjPP.iloc[ret_idx]:
-                    ret_window_vals[i] = corr_matrix[ret_idx_to_check, enc_idx]
-            sub_ret_to_enc.append(ret_window_vals)
-
-        # get subject mean at each index and add to the group array 
-        enc_to_ret.append(np.nanmean(sub_enc_to_ret, axis=0))
-        ret_to_enc.append(np.nanmean(sub_ret_to_enc, axis=0))
-
-    return enc_to_ret, ret_to_enc
 
 
 ################# PLOTTING
@@ -519,29 +365,103 @@ def heatmap_grid(mats, title=''):
     plt.show()
 
 
-def double_decoding_plot(vmpfc_acc, hipp_acc, title='', dpi=None,stars=False):
+def double_decoding_plot(vmpfc_acc, hipp_acc, title='', dpi=None,stars=False, save_path=None):
     
-    plt.figure(figsize=(2.5,3),dpi=dpi)
+    plt.figure(figsize=(2.7,3.5),dpi=dpi)
     plt.title(title, fontsize=14)
 
-    plt.bar(0,np.mean(vmpfc_acc), color='blue',alpha=0.4,edgecolor='blue',linewidth=2)
-    plt.errorbar(x=0, y=np.mean(vmpfc_acc), yerr=np.std(vmpfc_acc), color='black', capsize=10, linewidth=2, markeredgewidth=2)
+    plt.bar(0,np.mean(vmpfc_acc), color='blue',alpha=0.4, edgecolor='blue',linewidth=2)
+    plt.errorbar(x=0, y=np.mean(vmpfc_acc), yerr=np.std(vmpfc_acc)/np.sqrt(len(vmpfc_acc)), color='black', capsize=10, linewidth=2, markeredgewidth=2)
     jitter = (np.random.rand(len(vmpfc_acc))-0.5)/5
-    plt.scatter(np.zeros(len(vmpfc_acc))+jitter, vmpfc_acc, color='gray', edgecolor='black', alpha=0.5)
+    plt.scatter(np.zeros(len(vmpfc_acc))+jitter, vmpfc_acc, color='gray',linewidth=0,  alpha=0.5)
     
     plt.bar(1,np.mean(hipp_acc), color='blue',alpha=0.4,edgecolor='blue',linewidth=2)
-    plt.errorbar(x=1, y=np.mean(hipp_acc), yerr=np.std(hipp_acc), color='black', capsize=10, linewidth=2, markeredgewidth=2)
-    plt.scatter(np.ones(len(vmpfc_acc))+jitter, vmpfc_acc, color='gray', edgecolor='black', alpha=0.5)
+    plt.errorbar(x=1, y=np.mean(hipp_acc), yerr=np.std(hipp_acc)/np.sqrt(len(hipp_acc)), color='black', capsize=10, linewidth=2, markeredgewidth=2)
+    plt.scatter(np.ones(len(hipp_acc))+jitter, hipp_acc, color='gray', linewidth=0, alpha=0.5)
 
     if stars:
         plt.text(-0.05,0.3,'*',fontsize=20)
         plt.text(0.95,0.3,'*',fontsize=20)
     
-    plt.hlines(y=1/6, xmin=-0.5, xmax=1.5, linestyle='--', color='gray')
+    plt.hlines(y=1/6, xmin=-0.7, xmax=1.7, linestyle='--', linewidth=1.5, color='gray')
+    plt.xlim(-0.7,1.7)
     plt.ylim(0,0.4)
     plt.xticks([0,1],labels=['vmPFC','hippocampus'])
     plt.yticks([0,0.1,0.2,0.3,0.4])
     plt.ylabel('Decoding accuracy')
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path)
+    plt.show()
+
+
+
+def rsa_coefficient_plot(results, analysis_label, save_path=None,**kwargs):
+    results = results[results['analysis'] == analysis_label]
+    if analysis_label == 'ers':
+        figsize =(3.5,4)
+        title = 'Encoding Feedback to \nRetrieval Choice RSA'
+        xticks = [1,2,3,4]
+        xticklabels=['Encoding-\nRetrieval\nMatch', '|Value\nDifference|', 'Encoding-\nRetrieval\nMatch', '|Value\nDifference|']
+        y = [
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'enc_ret_match')].estimate.iloc[0],
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'value_diff')].estimate.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'enc_ret_match')].estimate.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'value_diff')].estimate.iloc[0]
+        ]
+        err = [
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'value_diff')].se.iloc[0],
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'enc_ret_match')].se.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'value_diff')].se.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'enc_ret_match')].se.iloc[0]
+        ]
+    else:
+        xticks=[1.5,3.5]
+        xticklabels=['|Value\nDifference|', '|Value\nDifference|']
+        y = [
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'value_diff')].estimate.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'value_diff')].estimate.iloc[0]
+        ]
+        err = [
+            results[(results.roi == 'vmpfc') & (results.coefficient == 'value_diff')].se.iloc[0],
+            results[(results.roi == 'hipp') & (results.coefficient == 'value_diff')].se.iloc[0]
+        ]
+        if analysis_label == 'fb':
+            title = 'Value RSA during Feedback'
+            figsize=(2.3,3)
+        else:
+            title = 'Old Object Value RSA\nduring Retrieval Choice'
+            figsize=(2.3,3.3)
+
+    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    fig.suptitle(title, fontsize=16)
+    
+    ax.errorbar(x = xticks, y = y, yerr=err, fmt='o', capsize=5, color='royalblue')
+    ax.axhline(0, color='gray', linestyle='--')
+    ax.set_xticks(xticks,labels=xticklabels, fontsize=8)
+    ax.set_xlabel('vmPFC         Hipp', fontsize=12)
+    ax.set_ylabel('Coefficient Estimate')
+    ax.set_title(kwargs.get("title", ''))
+    ax.set_xlim(0.5,4.5)
+    
+    if analysis_label == 'ers':
+        ax.text(0.94, 0.027, '*', fontsize=16)
+        ax.text(2.94, 0.027, '*', fontsize=16)
+        ax.set_yticks(np.arange(-0.01, 0.03, 0.01))
+        ax.set_ylim(-0.011,)
+    elif analysis_label == 'fb':
+        ax.text(1.4, 0.001, '*', fontsize=16)
+        ax.text(3.4, 0.001, '*', fontsize=16)
+        ax.set_ylim(-0.021,0.001)
+        ax.set_yticks([-0.02,-0.01,0])
+    elif analysis_label == 'choice':
+        ax.text(1.35, 0.002, 'n.s.', fontsize=8)
+        ax.text(3.35, 0.002, 'n.s.', fontsize=8)
+        ax.set_ylim(-0.021,0.001)
+        ax.set_yticks([-0.02,-0.01,0])
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path)
     plt.show()
 
 
@@ -549,66 +469,260 @@ def double_decoding_plot(vmpfc_acc, hipp_acc, title='', dpi=None,stars=False):
 
 
 
-
-
-
-
-
-
-
-def rsa_value_models_OLD(patterns, trial_type, n_perm=1000):
-    """Compute within-value correlation and compare to subject-specific permuted null, return subject z-scores"""
-    z_scores = []
-
-    for subj in tqdm(range(1,32)):
-
+### not currently using
+def rsa_value_models(patterns, trial_type):
+    """Compute correlation of data RDMs to value model RDMs"""
+    group_corrs_z = []
+    for subj in range(1, 32):
         beh_data = get_beh_data(subj)
         if trial_type == 'fb':
-            mask = beh_data.OldT==0
-            y = beh_data[mask].Outcome.values # scalar reward values
+            mask = beh_data.OldT == 0
+            vals = beh_data[mask].Outcome.values
         elif trial_type == 'choice':
-            mask = beh_data.OldT==1 # old choices
-            y = beh_data[mask].ObjPP.values # scalar reward values
+            mask = beh_data.OldT == 1
+            vals = beh_data[mask].ObjPP.values
+        elif trial_type == 'choice_new':
+            trial_type = 'choice'
+            mask = beh_data.OldT == 0
+            vals = beh_data[mask].Outcome.values
+        runs = beh_data.Run.values[mask]
+
         X = patterns[subj][trial_type][mask]
+        triu_idx = np.triu_indices(len(X), k=1)
+        across_run_mask = runs[triu_idx[0]] != runs[triu_idx[1]]
 
-        neural_rdm = 1 - np.corrcoef(X)
-        # model_rdm = (y[:, None] != y[None, :]).astype(float)
-        model_rdm = np.abs(y[:, None] - y[None, :]) # model is scalar difference in reward
+        # neural RDM (pairwise dissimilarities)
+        neural_rdm_upper = (1 - np.corrcoef(X, rowvar=True))[triu_idx][across_run_mask]
+        # compute model RDM (pairwise differences)
+        model_rdm_upper = np.abs(vals[:, None] - vals[None, :])[triu_idx][across_run_mask]
 
-        # Vectorize upper triangle
-        triu_idx = np.triu_indices_from(neural_rdm, k=1)
-        neural_vec = neural_rdm[triu_idx]
-        model_vec = model_rdm[triu_idx]
-
-        # Observed correlations
-        rho_obs = spearmanr(neural_vec, model_vec).correlation
-
-        # Null distributions
-        rhos_null = []
-        for _ in range(n_perm):
-            y_shuff = np.random.permutation(y)
-            model_rdm_shuff = np.abs(y_shuff[:, None] - y_shuff[None, :])
-            rhos_null.append(spearmanr(neural_vec, model_rdm_shuff[triu_idx]).correlation)
-
-        # Compute z-scores
-        z = (rho_obs - np.mean(rhos_null)) / np.std(rhos_null)
-        z_scores.append(z)
-
-    return np.array(z_scores)
+        r = np.corrcoef(neural_rdm_upper, model_rdm_upper)[0, 1]
+        group_corrs_z.append(np.arctanh(r))  # Fisher z-transform
+    print('Group t-test against 0: p =', ttest_1samp(group_corrs_z, 0).pvalue)
+    return group_corrs_z
 
 
-def ers_z_scores_OLD(patterns, type='fb_to_choice', n_iter=1000):
+######## for permutation testing
+
+def get_encoding_retrieval_indices(sub_num, only_unlucky=False, return_values=False, return_runs=False):
+    """
+    find retrieval trials and their corresponding encoding trials
+    exclude pairs with encoding trials having no response
+    """
+    beh_data = get_beh_data(sub_num)
+    encoding_indices, retrieval_indices, value, run = [],[],[],[]
+    for i in range(len(beh_data)):
+        if beh_data.OldT.iloc[i] == 1:
+            enc_trial = beh_data.index[beh_data.Trial == beh_data.encTrialNum.iloc[i]] # idx of row whose Trial is the encTrialNum of retrieval trial
+            if len(enc_trial) == 1: # this rules out instances when the encoding trial was invalid (no response) and is therefore absent in beh_data
+                if not only_unlucky or beh_data.Q_diff.iloc[i] < 0: # either including all trials, or if not, just the unlucky retrieval choices
+                    encoding_indices.append(enc_trial[0])
+                    retrieval_indices.append(i)
+                    value.append(beh_data.ObjPP.iloc[i])
+                    run.append(beh_data.Run.iloc[i])
+    if return_values and return_runs:
+        return np.array(encoding_indices), np.array(retrieval_indices), np.array(value), np.array(run)
+    elif return_values:
+        return np.array(encoding_indices), np.array(retrieval_indices), np.array(value)
+    return np.array(encoding_indices), np.array(retrieval_indices)
+
+
+def permute_retrieval_indices(encoding_idx, retrieval_idx, values_to_match=None, min_sep=10, max_attempts=100):
+    """
+    Permute retrieval_idx while matching value pairings, enforcing a minimum separation of 10 trials.
+    """
+    if values_to_match is None:
+        values_to_match = np.zeros_like(retrieval_idx)
+    permuted = np.empty_like(retrieval_idx)
+    for val in np.unique(values_to_match):
+        idxs = np.nonzero(values_to_match == val)[0]
+        if len(idxs) <= 1:
+            print(f"Warning: only 1 datapoint for value group during permutation!")
+        # try several times until distance condition is met
+        for _ in range(max_attempts):
+            shuffled = np.random.permutation(retrieval_idx[idxs])
+            # check minimum distance constraint
+            too_close = np.abs(shuffled - encoding_idx[idxs]) < min_sep
+            if not np.any(too_close):
+                permuted[idxs] = shuffled
+                break
+        else:
+            raise ValueError(f"Could not satisfy permutation tests in {max_attempts} attempts.")
+    return permuted
+
+
+def ers_model(patterns, trial_type='fb_to_choice', n_perm=1000):
     """fb to choice ers helper"""
-    ers_z_scores = []
-    for sub_num in range(1,32):
-        corr_matrix = get_corr_matrix(patterns, sub_num, type)
-        encoding_indices, retrieval_indices, values = get_encoding_retrieval_indices(sub_num, return_values=True)
-        mean_corr = np.mean(corr_matrix[retrieval_indices, encoding_indices])
-        perm_corrs = []
-        for _ in range(n_iter):
-            permuted_retrieval = permute_retrieval_indices(encoding_indices, retrieval_indices, values_to_match = values)
-            perm_corrs.append( np.mean(corr_matrix[permuted_retrieval, encoding_indices]) )
-        z = (mean_corr - np.mean(perm_corrs)) / np.std(perm_corrs, ddof=1)
-        ers_z_scores.append(z)
+    group_ers = []
+    subj_data = []
+    for subj in range(1,32):
+        corr_matrix = compute_corrs(patterns, subj, trial_type)
+        encoding_indices, retrieval_indices, values = get_encoding_retrieval_indices(subj, return_values=True)
+        trial_ers_z = np.arctanh(corr_matrix[encoding_indices,retrieval_indices])
+        group_ers.append(np.mean(trial_ers_z))
+        subj_data.append((corr_matrix, encoding_indices, retrieval_indices, values))
+    
+    group_null = []
+    for _ in tqdm(range(n_perm)):
+        subj_nulls = []
+        for corr_matrix, encoding_indices, retrieval_indices, values in subj_data:
+            permuted_retrieval = permute_retrieval_indices(encoding_indices, retrieval_indices,
+                                                            values_to_match = values, min_sep=10)
+            perm_ers_z = np.arctanh(corr_matrix[encoding_indices,permuted_retrieval])
+            subj_nulls.append(np.mean(perm_ers_z))
+        # now we need to boostrap (sample with replacement) the subject null values to account for subject variability
+        # subj_nulls = np.random.choice(subj_nulls, replace=True)
+        group_null.append(np.mean(subj_nulls))  # group-level mean of the boostrapped sample
 
-    return ers_z_scores
+    print(f'Permutation test p = {np.mean( group_null > np.mean(group_ers) )}')
+    return group_ers, group_null
+
+
+def ers_kernel(patterns, trial_type='fb_to_choice'):
+    enc_to_ret,ret_to_enc = [],[] 
+    for sub_num in range(1,32):
+        sub_enc_to_ret,sub_ret_to_enc = [],[] 
+        beh_data = get_beh_data(sub_num)
+        corr_matrix = compute_corrs(patterns, sub_num, trial_type)
+        encoding_indices,retrieval_indices = get_encoding_retrieval_indices(sub_num)
+
+        for enc_idx,ret_idx in zip(encoding_indices, retrieval_indices):
+            enc_window_vals = np.repeat(np.nan, 11) # 5 trials before encoding and 5 trials after
+            for i,step in enumerate(range(-5,6)):
+                enc_idx_to_check = enc_idx + step
+                # make sure it's a valid trial and control to be not crossing a reversal
+                if 0 < enc_idx_to_check < len(beh_data) and beh_data.LuckyDeck.iloc[enc_idx_to_check] == beh_data.LuckyDeck.iloc[enc_idx]:
+                    # if beh_data.Outcome.iloc[enc_idx_to_check] == beh_data.Outcome.iloc[ret_idx]:
+                    enc_window_vals[i] = corr_matrix[enc_idx_to_check,ret_idx]
+            sub_enc_to_ret.append(enc_window_vals)
+
+            ret_window_vals = np.repeat(np.nan, 11) 
+            for i,step in enumerate(range(-5,6)): 
+                ret_idx_to_check = ret_idx + step
+                if 0 < ret_idx_to_check < len(beh_data) and beh_data.LuckyDeck.iloc[ret_idx_to_check] == beh_data.LuckyDeck.iloc[ret_idx]: 
+                    # if beh_data.ObjPP.iloc[ret_idx_to_check] == beh_data.ObjPP.iloc[ret_idx]:
+                    ret_window_vals[i] = corr_matrix[enc_idx, ret_idx_to_check]
+            sub_ret_to_enc.append(ret_window_vals)
+
+        # get subject mean at each index and add to the group array 
+        enc_to_ret.append(np.nanmean(sub_enc_to_ret, axis=0))
+        ret_to_enc.append(np.nanmean(sub_ret_to_enc, axis=0))
+
+    return enc_to_ret, ret_to_enc
+
+
+
+
+# from sklearn.metrics.pairwise import cosine_similarity
+# def rsa_value_models(patterns, trial_type, n_perm=1000):
+#     """Compute within-value correlation and compare to null from within-subject permutation, 
+#     return group mean and null dist. Permutes trial labels, only across-run correlations included."""
+
+#     subj_data = []  # store neural RDM, model values, and info for permutations
+#     group_corrs = []  # Fisher z-transformed Spearman rho per subject
+
+#     for subj in range(1, 32):
+#         beh_data = get_beh_data(subj)
+#         if trial_type == 'fb':
+#             mask = beh_data.OldT == 0
+#             vals = beh_data[mask].Outcome.values
+#         elif trial_type == 'choice':
+#             mask = beh_data.OldT == 1
+#             vals = beh_data[mask].ObjPP.values
+#         elif trial_type == 'choice_new':
+#             trial_type = 'choice'
+#             mask = beh_data.OldT == 0
+#             vals = beh_data[mask].Outcome.values
+#         runs = beh_data.Run.values[mask]
+
+#         X = patterns[subj][trial_type][mask]
+#         triu_idx = np.triu_indices(len(X), k=1)
+#         across_run_mask = runs[triu_idx[0]] != runs[triu_idx[1]]
+
+#         # neural RDM (pairwise dissimilarities)
+#         neural_rdm_upper = (1 - np.corrcoef(X, rowvar=True))[triu_idx][across_run_mask]
+#         # compute model RDM (pairwise differences)
+#         model_rdm_upper = np.abs(vals[:, None] - vals[None, :])[triu_idx][across_run_mask]
+
+#         r = np.corrcoef(neural_rdm_upper, model_rdm_upper)[0, 1]
+#         group_corrs.append(np.arctanh(r))  # Fisher z-transform
+#         subj_data.append((neural_rdm_upper, vals, triu_idx, across_run_mask))
+
+#     # null distribution via trial-label permutation
+#     group_null = []
+#     for _ in tqdm(range(n_perm)):
+#         subj_nulls = []
+#         for neural_rdm_upper, vals, triu_idx, across_run_mask in subj_data:
+#             # permute value labels and recompute model RDM
+#             vals_perm = np.random.permutation(vals)
+#             model_rdm_perm = np.abs(vals_perm[:, None] - vals_perm[None, :])[triu_idx][across_run_mask]
+#             r_perm = np.corrcoef(neural_rdm_upper, model_rdm_perm)[0, 1]
+#             subj_nulls.append(np.arctanh(r_perm))
+
+#         # now we need to boostrap (sample with replacement) the subject null values to account for subject variability
+#         # subj_nulls = np.random.choice(subj_nulls, replace=True)
+#         group_null.append(np.mean(subj_nulls))  # group-level mean of the boostrapped sample
+
+#     print(f"Permutation test p = {np.mean(group_null > np.mean(group_corrs))}")
+#     return group_corrs, group_null
+
+
+
+# def rsa_value_models_OLD(patterns, trial_type, n_perm=1000):
+#     """Compute within-value correlation and compare to subject-specific permuted null, return subject z-scores"""
+#     z_scores = []
+
+#     for subj in tqdm(range(1,32)):
+
+#         beh_data = get_beh_data(subj)
+#         if trial_type == 'fb':
+#             mask = beh_data.OldT==0
+#             y = beh_data[mask].Outcome.values # scalar reward values
+#         elif trial_type == 'choice':
+#             mask = beh_data.OldT==1 # old choices
+#             y = beh_data[mask].ObjPP.values # scalar reward values
+#         X = patterns[subj][trial_type][mask]
+
+#         neural_rdm = 1 - np.corrcoef(X)
+#         # model_rdm = (y[:, None] != y[None, :]).astype(float)
+#         model_rdm = np.abs(y[:, None] - y[None, :]) # model is scalar difference in reward
+
+#         # Vectorize upper triangle
+#         triu_idx = np.triu_indices_from(neural_rdm, k=1)
+#         neural_vec = neural_rdm[triu_idx]
+#         model_vec = model_rdm[triu_idx]
+
+#         # Observed correlations
+#         rho_obs = spearmanr(neural_vec, model_vec).correlation
+
+#         # Null distributions
+#         rhos_null = []
+#         for _ in range(n_perm):
+#             y_shuff = np.random.permutation(y)
+#             model_rdm_shuff = np.abs(y_shuff[:, None] - y_shuff[None, :])
+#             rhos_null.append(spearmanr(neural_vec, model_rdm_shuff[triu_idx]).correlation)
+
+#         # Compute z-scores
+#         z = (rho_obs - np.mean(rhos_null)) / np.std(rhos_null)
+#         z_scores.append(z)
+
+#     return np.array(z_scores)
+
+
+# def ers_z_scores_OLD(patterns, type='fb_to_choice', n_iter=1000):
+#     """fb to choice ers helper"""
+#     ers_z_scores = []
+#     for sub_num in range(1,32):
+#         corr_matrix = compute_corrs(patterns, sub_num, type)
+#         encoding_indices, retrieval_indices, values = get_encoding_retrieval_indices(sub_num, return_values=True)
+#         mean_corr = np.mean(corr_matrix[encoding_indices,retrieval_indices])
+#         perm_corrs = []
+#         for _ in range(n_iter):
+#             permuted_retrieval = permute_retrieval_indices(encoding_indices, retrieval_indices, values_to_match = values)
+#             perm_corrs.append( np.mean(corr_matrix[encoding_indices,permuted_retrieval]) )
+#         z = (mean_corr - np.mean(perm_corrs)) / np.std(perm_corrs, ddof=1)
+#         ers_z_scores.append(z)
+
+#     return ers_z_scores
+
+

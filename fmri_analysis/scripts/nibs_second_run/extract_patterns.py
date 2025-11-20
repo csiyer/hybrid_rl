@@ -48,10 +48,8 @@ def process_one_sub(sub_num):
                     print('ALL-ZERO VOXELS FOUND: ', sub_id, roi, beta_file)
                     beta_masked = np.delete(beta_masked, allzero_voxels, axis=0)
 
-                # normalize voxels through time
-                beta_normalized = (beta_masked - np.mean(beta_masked, axis=1, keepdims=True)) / np.std(beta_masked, axis=1, keepdims=True)
                 # save
-                roi_patterns_allruns[trial_type].append(beta_normalized)
+                roi_patterns_allruns[trial_type].append(beta_masked)
 
         # concatenate across runs
         for k, v in roi_patterns_allruns.items():

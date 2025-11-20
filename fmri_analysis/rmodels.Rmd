@@ -1,0 +1,338 @@
+```{r}
+#################################### BEHAVIORAL
+library(lme4)
+library(dplyr)
+library(ggplot2)
+library(interplot)
+library(lmerTest)
+library(lmerMultiMember)
+library(showtext)
+library(rstan)
+library(loo)
+font_add("Palatino", "/System/Library/Fonts/Supplemental/Palatino.ttc") # macOS path
+showtext_auto() # Turn on showtext
+```
+
+```{r}
+data <- read.csv("/Users/chrisiyer/_Current/lab/code/hybrid_rl/fmri_analysis/data/hybrid_data.csv")
+```
+
+```{r}
+data$RevT_c <- data$RevT - 12
+data$EncRevT_c <- data$EncRevT - 12
+data$ObjPP_c <- data$ObjPP - 0.5
+data$PP_c <- data$PP - 0.5
+data$oneback_choosered_contrast <- ifelse(dplyr::lag(data$ChooseRed) == 1, 1, -1)
+data$oneback_outcome_red <- data$oneback_choosered_contrast * data$PP_c
+data$logRT <- log(data$RT)
+data$OldValRed_c <- data$OldValRed - 0.5
+data$Q_red_c <- data$Q_red - 0.5
+```
+
+```{r}
+###################################### Incremental / Episodic
+model_incep <- glmer(ChooseRed ~ OldValRed_c + Q_red_c + (1 + OldValRed_c + Q_red_c | Sub),
+  data = data, family = binomial
+)
+summary(model_incep)
+```
+
+```{r}
+fit <- load("/Users/chrisiyer/_Current/lab/code/hybrid_rl/fmri_analysis/data/stanfit_rl")
+log_lik_standard <- extract_log_lik(standard_fit)
+looc_standard <- loo(log_lik_standard, cores = 4)
+print(looc_standard)
+# waic_standard<-waic(log_lik_standard)
+```
+
+```{r}
+fit2 <- load("/Users/chrisiyer/_Current/lab/code/hybrid_rl/fmri_analysis/data/stanfit_hybridrl")
+log_lik_hybrid <- extract_log_lik(hybrid1_fit)
+looc_hybrid <- loo(log_lik_hybrid, cores = 4)
+print(looc_hybrid)
+# waic_hybrid<-waic(log_lik_hybrid)
+```
+
+```{r}
+###################################### RT
+model_rt <- lmer(logRT ~ ObjPP_c + Q_diff + (1 + ObjPP_c + Q_diff | Sub), data = data)
+summary(model_rt)
+```
+
+```{r}
+###################################### Reversal interactions
+model_feedback <- glmer(ChooseRed ~ oneback_outcome_red * RevT_c + (1 + oneback_outcome_red + RevT_c | Sub),
+  data = data, family = binomial
+)
+summary(model_feedback)
+```
+
+```{r}
+data %>%
+  filter(!is.na(oneback_outcome_red), !is.na(RevT_c)) %>%
+  group_by(Sub) %>%
+  summarise(
+    sd_oneback = sd(oneback_outcome_red),
+    sd_RevT = sd(RevT_c),
+    sd_interaction = sd(oneback_outcome_red * RevT_c)
+  )
+
+p <- interplot(model_feedback, "oneback_outcome_red", "RevT_c") +
+  theme_classic(base_family = "Palatino") + ggtitle("     Deck Feedback") +
+  theme(text = element_text(size = 24), legend.position = "none") +
+  xlab("Trials Since Reversal") +
+  ylab("Effect of Last Deck \nFeedback on Next Choice") +
+  scale_x_continuous(labels = c(2, 7, 12, 17, 25, 30))
+p$layers[[2]]$aes_params$fill <- "#1f77b4"
+# redraw the line so it goes on top
+p <- p + geom_line(data = p$data, aes(x = fake, y = coef1), color = "black", size = 3)
+# ggsave("reversal_interaction_feedback.png", p, width = 7, height = 7, dpi = 300)
+```
+
+```{r}
+model_encoding <- glmer(OldObjC ~ ObjPP_c * EncRevT_c + (1 + ObjPP_c | Sub),
+  data = data, family = binomial
+)
+summary(model_encoding)
+```
+
+```{r}
+q <- interplot(model_encoding, "ObjPP_c", "EncRevT_c") +
+  theme_classic(base_family = "Palatino") + theme(text = element_text(size = 24), legend.position = "none") +
+  ggtitle("     Object Value") +
+  # scale_fill_brewer(palette = "Blues",direction=-1)+
+  xlab("Trials Since Reversal\nat Encoding") + ylab("Effect of Object Value \non Retrieval Choice") +
+  scale_x_continuous(labels = c(2, 7, 12, 17, 25, 30))
+q$layers[[2]]$aes_params$fill <- "#1f77b4"
+# redraw the line so it goes on top
+q <- q + geom_line(data = q$data, aes(x = fake, y = coef1), color = "black", size = 3)
+q
+# ggsave("reversal_interaction_encoding.png", p, width = 7, height = 7, dpi = 300)
+```
+
+```{r}
+model_retrieval <- glmer(OldObjC ~ ObjPP_c * RevT_c + (1 + ObjPP_c | Sub),
+  data = data, family = binomial
+)
+summary(model_retrieval)
+```
+
+```{r}
+###################################### Reversal learning
+model_lucky <- glmer(LuckyDeckC ~ RevT_c + (1 + RevT_c | Sub), data = data, family = binomial)
+summary(model_lucky)
+```
+
+```{r}
+###################################### Encoding effects
+new_columns <- c(
+  "Outcome_enc", "Q_chosen_enc", "PE_enc", "PE_enc_unsigned", "PE_enc_sign",
+  "PE_prevtrial_enc", "PE_prevtrial_enc_unsigned", "PE_prevtrial_enc_sign",
+  "RT_enc", "RevT_enc_centered"
+)
+data[new_columns] <- NA
+for (i in which(data$OldT == 1)) {
+  row <- data[i, ]
+  enc_idx <- which(data$Trial == row$encTrialNum & data$Sub == row$Sub)
+  if (length(enc_idx) == 0) {
+    next
+  }
+  enc_idx <- enc_idx[1]
+  data$Q_chosen_enc[i] <- data$Q_chosen[enc_idx]
+  data$PE_enc[i] <- data$PE[enc_idx]
+  if (enc_idx != 1) {
+    data$PE_prevtrial_enc[i] <- data$PE[enc_idx - 1]
+  }
+}
+data$PE_enc_unsigned <- abs(data$PE_enc)
+data$PE_enc_sign <- sign(data$PE_enc)
+data$PE_prevtrial_enc_unsigned <- abs(data$PE_prevtrial_enc)
+data$PE_prevtrial_enc_sign <- sign(data$PE_prevtrial_enc)
+```
+
+```{r}
+# should i add ObjPP and Q_chosen of retrieval trial? I don't think so...
+model_submem <- glmer(
+  OptObj ~ PE_enc + PE_prevtrial_enc + EncRevT_c + Q_chosen_enc +
+    (1 + PE_enc + PE_prevtrial_enc + Q_chosen_enc | Sub),
+  data = data, family = binomial
+)
+summary(model_submem)
+```
+
+
+
+
+
+
+
+```{r load rsa data}
+############################### NEURAL DATA ###############################
+# data is pre-extracted so we have a dataframe with columns
+# subject, roi, trial1, trial2, corr_z, trial_type, value_diff, trial_distance, enc_ret_match
+# trial_type is either 'fb', 'choice_new', 'choice_old', or 'fb_to_choice'
+all_data <- read.csv("/Users/chrisiyer/Downloads/rsa_data.csv")
+df_vmpfc <- filter(all_data, roi == "vmpfc")
+df_hipp <- filter(all_data, roi == "hipp")
+
+library(lmerTest) # Load BEFORE lmerMultiMember to get df and p-values automatically
+library(lmerMultiMember)
+library(lme4)
+library(dplyr)
+library(Matrix)
+
+results <- list()
+```
+
+```{r weight function}
+# Create membership weight matrix for a df: equal weights for the two trials (0.5 each)
+# weights_from_columns accepts a data.frame of membership columns (e.g., trial_id1, trial_id2)
+# It will return a sparse matrix with rows = observations, cols = unique trial ids.
+make_Wp <- function(df) {
+  weights_from_columns(df[, c("trial1", "trial2")])
+}
+```
+
+```{r rsa feedback analysis}
+##### value at feedback
+# vmpfc
+df_fb <- filter(df_vmpfc, trial_type == "fb")
+weights <- make_Wp(df_fb)
+results[["vmpfc"]][["fb"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + trial_distance + (value_diff | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_fb
+)
+summary(results[["vmpfc"]][["fb"]])
+contest(results[["vmpfc"]][["fb"]], c(0, 1, 0), joint = FALSE)
+
+# hipp
+df_fb <- filter(df_hipp, trial_type == "fb")
+weights <- make_Wp(df_fb)
+results[["hipp"]][["fb"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + trial_distance + (value_diff | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_fb
+)
+summary(results[["hipp"]][["fb"]])
+contest(results[["hipp"]][["fb"]], c(0, 1, 0), joint = FALSE)
+```
+
+```{r}
+##### value at choice
+# vmpfc
+df_choice <- filter(df_vmpfc, trial_type == "choice_old")
+weights <- make_Wp(df_choice)
+results[["vmpfc"]][["choice"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + trial_distance + (value_diff | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_choice
+)
+summary(results[["vmpfc"]][["choice"]])
+contest(results[["vmpfc"]][["choice"]], c(0, 1, 0), joint = FALSE)
+
+# hipp
+df_choice <- filter(df_hipp, trial_type == "choice_old")
+weights <- make_Wp(df_choice)
+results[["hipp"]][["choice"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + trial_distance + (value_diff | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_choice
+)
+summary(results[["hipp"]][["choice"]])
+contest(results[["hipp"]][["choice"]], c(0, 1, 0), joint = FALSE)
+```
+
+```{r}
+##### fb-choice encoding retrieval similarity
+# vmpfc
+df_ers <- filter(df_vmpfc, trial_type == "fb_to_choice")
+weights <- make_Wp(df_ers)
+results[["vmpfc"]][["ers"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + enc_ret_match + trial_distance + (value_diff + enc_ret_match | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_ers
+)
+summary(results[["vmpfc"]][["ers"]])
+contest(results[["vmpfc"]][["ers"]], c(0, 1, 0, 0), joint = FALSE)
+contest(results[["vmpfc"]][["ers"]], c(0, 0, 1, 0), joint = FALSE)
+
+# hipp
+df_ers <- filter(df_hipp, trial_type == "fb_to_choice")
+weights <- make_Wp(df_ers)
+results[["hipp"]][["ers"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + enc_ret_match + trial_distance + (value_diff + enc_ret_match | subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_ers
+)
+summary(results[["hipp"]][["ers"]])
+contest(results[["hipp"]][["ers"]], c(0, 1, 0, 0), joint = FALSE)
+contest(results[["hipp"]][["ers"]], c(0, 0, 1, 0), joint = FALSE)
+```
+
+
+```{r}
+df_ers <- filter(df_hipp, trial_type == "fb_to_choice")
+weights <- make_Wp(df_ers)
+results[["hipp"]][["ers"]] <- lmerMultiMember::lmer(
+  corr_z ~ value_diff + enc_ret_match + trial_distance + (value_diff + enc_ret_match || subject) + (1 | trial_members),
+  memberships = list(trial_members = weights),
+  data = df_ers,
+  control = lmerControl(optCtrl = list(maxfun = 1000000))
+)
+summary(results[["hipp"]][["ers"]])
+contest(results[["hipp"]][["ers"]], c(0, 1, 0, 0), joint = FALSE)
+contest(results[["hipp"]][["ers"]], c(0, 0, 1, 0), joint = FALSE)
+```
+
+
+```{r}
+saveRDS(results, "fmri_analysis/data/rmodels_results.rds")
+```
+
+```{r extract results for plotting}
+# Extract coefficients, SEs, and p-values from all models for Python plotting
+extract_model_results <- function(model, roi, analysis) {
+  # Get coefficient summary
+  coef_summary <- coef(summary(model))
+
+  # Get p-values using contest for each coefficient
+  n_coefs <- length(fixef(model))
+  p_values <- numeric(n_coefs)
+
+  for (i in 1:n_coefs) {
+    contrast <- rep(0, n_coefs)
+    contrast[i] <- 1
+    test_result <- contest(model, contrast, joint = FALSE)
+    p_values[i] <- test_result$`Pr(>|t|)`
+  }
+
+  # Create data frame
+  df <- data.frame(
+    roi = roi,
+    analysis = analysis,
+    coefficient = rownames(coef_summary),
+    estimate = coef_summary[, "Estimate"],
+    se = coef_summary[, "Std. Error"],
+    t_value = coef_summary[, "t value"],
+    p_value = p_values
+  )
+
+  return(df)
+}
+
+# Extract results from all models
+all_results <- data.frame()
+
+for (roi in c("vmpfc", "hipp")) {
+  for (analysis in c("fb", "choice", "ers")) {
+    model <- results[[roi]][[analysis]]
+    df <- extract_model_results(model, roi, analysis)
+    all_results <- rbind(all_results, df)
+  }
+}
+
+# Save to CSV for Python
+write.csv(all_results, "fmri_analysis/data/regression_results.csv", row.names = FALSE)
+print(all_results)
+```
