@@ -1,7 +1,4 @@
-/********* THINGS TO REVISIT
- * Feedback trial stimuli
- * testing everything
-/*********/ 
+/* Hybrid episodic-incremental card game (jsPsych 8). Parameters are in params.js, helpers in functions.js. */
 var jsPsych = initJsPsych();
 
 
@@ -68,8 +65,9 @@ var iti = {
     type: jsPsychHtmlKeyboardResponse,
     stimulus: '<div style="font-size:60px;">+</div>',
     choices: [],
-    trial_duration: get_iti(),
-    data: { trial_type: 'iti' }
+    trial_duration: () => get_iti(),   // drawn anew on every trial
+    // jsPsych sets data.trial_type to the plugin name, so task labels are set in on_finish
+    on_finish: (data) => { data.trial_type = 'iti' }
 };
 
 
@@ -104,7 +102,7 @@ var instructions = {
 
         "<p style='font-size: 150%'><b>Instructions</b></p>" +
         "<p><img  style='width:80%'' src='stimuli/examples/example-choice.png'></img></p>" +
-        "<p>In this experiment, you will play a card came.</p>" +
+        "<p>In this experiment, you will play a card game.</p>" +
         "<p>On each trial, you will pick between two cards, from an <b>orange deck</b> and a <b>blue deck</b>.</p>" +
         "<p>You will have " + params.choice_time / 1000 + " seconds to choose a card with the <b>left (&#x2190;) and right (&#x2192;) arrow keys</b>.</p>" +
         "<p>Let's say you pick the microscope...</p>"
@@ -199,38 +197,8 @@ var comprehension_check = {
         options: ["&#x2190;", "&#x2192;"]
     }],
     on_finish: function (data) {
-        var responses = JSON.parse(data.responses);
-        var incorrect = false;
-        if (responses["Q0"] != "2 decks of cards") {
-            incorrect = true;
-        } else if (responses["Q1"] != "True") {
-            incorrect = true;
-        } else if (responses["Q2"] != "$0.00 - $1.00") {
-            incorrect = true;
-        } else if (responses["Q3"] != "True") {
-            incorrect = true;
-        } else if (responses["Q4"] != "True") {
-            incorrect = true;
-        } else if (responses["Q5"] != "True") {
-            incorrect = true;
-        } else if (responses["Q6"] != "&#x2190;") {
-            incorrect = true;
-        } 
-        data.failed_comprehension_check = incorrect
-        // if (incorrect && !params.local) {
-        //     var new_timeline = {
-        //         timeline: [repeat_screen,
-        //             instructions_repeat,
-        //             comprehension_check]
-        //     }
-        // } else {
-        //     var new_timeline = {
-        //         timeline: [start_experiment,
-        //             start_experiment2,
-        //             task2_procedure,
-        //             block_break1]
-        //     }
-        // }
+        const answers = ["2 decks of cards", "True", "$0.00 - $1.00", "True", "True", "True", "&#x2190;"]
+        data.failed_comprehension_check = answers.some((a, i) => data.response["Q" + i] != a)
     }
 };
 
@@ -246,10 +214,10 @@ var post_practice = {
         "<p>You are ready to begin the experiment.</p>" +
         "<p>Press the 'Continue' button to begin.</p>",
     choices: ['Continue'],
-    trial_duration: [10000],
+    trial_duration: 10000,
     on_finish: function (){
         // change the trial types so they are marked for practice
-        ['choice','feedback','confirmation'].forEach(trial_label => {
+        ['choice', 'feedback', 'confirmation', 'iti'].forEach(trial_label => {
             let trials_to_edit = jsPsych.data.get().filter({trial_type: trial_label});
             trials_to_edit.trials.forEach(trial => {
                 trial.trial_type = trial_label + "_practice"
@@ -257,13 +225,14 @@ var post_practice = {
         });
 
         // reset for the experiment
-        trial_number = 0
-        block_number = 0
-        trials_since_reversal = 0
-        old_trial_tracking = reset_old_trial_tracking()
-        outcomes = generate_outcomes() // new outcomes
-        reversals = generate_block_reversals() // set new reversals
-        [deck_locs.blue, deck_locs.orange] = [deck_locs.orange, deck_locs.blue] // reverse deck locations
+        trial_number = 0;
+        block_number = 0;
+        trials_since_reversal = 0;
+        old_trial_tracking = reset_old_trial_tracking();
+        all_outcomes = [];
+        outcomes = generate_outcomes();                         // new outcomes
+        reversals = generate_reversals(params.n_trials_total);  // reversal schedule for the whole experiment
+        [deck_locs.blue, deck_locs.orange] = [deck_locs.orange, deck_locs.blue];  // swap deck locations
     }
 }
 
@@ -285,13 +254,13 @@ if (Math.random () <= 0.5) {// initialize random which deck is lucky
     var deck_locs = { blue: 'right', orange: 'left'}
 }
 
-// initialize outcomes and reversals
+// initialize outcomes and reversals (practice first; both are reset after practice)
 var outcomes = generate_outcomes() // reset at each reversal
-var reversals = generate_block_reversals() // just for one block, will be reset
+var reversals = generate_reversals(params.n_practice_trials)
 
 // keep track of all objects we've already used
-var possible_object_nums = [] 
-for (var i = 1; i <= 665; i++) {
+var possible_object_nums = []
+for (var i = 1; i <= params.n_objects; i++) {
     possible_object_nums.push(i)
 }
 var old_object_nums_already_repeated = []
@@ -300,7 +269,7 @@ var old_object_nums_already_repeated = []
 
 function reset_old_trial_tracking() {
     var old_trial_tracking = []
-    for (var i = 0; i < params.n_trials_total; i++) {
+    for (var i = 0; i < Math.max(params.n_trials_total, params.n_practice_trials); i++) {
         old_trial_tracking[i] = {
             'trial_number': NaN,
             'object': 'none',
@@ -328,6 +297,16 @@ var trials_since_reversal = 0
 // data temporarily on each trial in the following variable
 var temp_data = {}
 
+// draw a new object for each deck, and the next card value from each deck
+function assign_new_objects() {
+    for (const deck of ['blue', 'orange']) {
+        var rand_idx = get_random_index(possible_object_nums)
+        temp_data[deck + '_object'] = possible_object_nums[rand_idx]
+        possible_object_nums.splice(rand_idx, 1)  // each object is used only once as a new object
+        temp_data[deck + '_value'] = outcomes[deck_lucks[deck]].shift()
+    }
+}
+
 var choice = {
     type: jsPsychHtmlKeyboardResponse,
     stimulus: "",
@@ -336,26 +315,14 @@ var choice = {
     response_ends_trial: true,
     on_start: function (choice) {
         // all of this is stored in temp_data and then reloaded in the on_finish because accessing choice.data doesn't work
+        temp_data = {};  // clear the previous trial's values (e.g. old-trial fields)
         temp_data.trial_type = 'choice';
         temp_data.trial_number = trial_number;
         temp_data.block_number = block_number;
         temp_data.reversal_trial = 0;
-        temp_data.lucky_deck = curr_lucky_deck,
-        temp_data.blue_luck = deck_lucks['blue'];
-        temp_data.orange_luck = deck_lucks['orange'];
         temp_data.blue_loc = deck_locs['blue'];
         temp_data.orange_loc = deck_locs['orange'];
         temp_data.old_trial = 0;
-
-        if (params.randomize_deck_locs_per_trial) { // not currently using this
-            if (Math.random() <= 0.5) {
-                deck_locs = { blue: 'left', orange: 'right'};
-            } else {
-                deck_locs = { blue: 'right', orange: 'left'};
-            }
-            temp_data.blue_loc = deck_locs['blue'];
-            temp_data.orange_loc = deck_locs['orange'];
-        } 
 
         // First, is it a reversal? figure out which deck is lucky
         if (reversals.includes(trial_number)) {
@@ -369,6 +336,13 @@ var choice = {
         }
         temp_data.trials_since_reversal = trials_since_reversal
         trials_since_reversal += 1
+        temp_data.lucky_deck = curr_lucky_deck;
+        temp_data.blue_luck = deck_lucks['blue'];
+        temp_data.orange_luck = deck_lucks['orange'];
+        // refill a deck if a long reversal period used up its cards
+        for (const luck of ['lucky', 'unlucky']) {
+            if (outcomes[luck].length < 2) outcomes[luck] = outcomes[luck].concat(generate_deck_outcomes(luck))
+        }
 
 
         // Next, is this an old trial?
@@ -376,9 +350,9 @@ var choice = {
             temp_data.old_trial = 1
 
             // our strategy will be to get candidate old trials and then select based on some criteria
-            old_candidates = []
-            min_back = trial_number - params.old_delay_min
-            max_back = Math.max( trial_number - params.old_delay_max, 0)
+            var old_candidates = []
+            var min_back = trial_number - params.old_delay_min
+            var max_back = Math.max( trial_number - params.old_delay_max, 0)
             for (var i = max_back; i <= min_back; i++) {
                 /* search for candidate old trials that
                     - have only been shown once
@@ -396,11 +370,11 @@ var choice = {
             }
             if (old_candidates.length > 0) {
                 // we will prioritize objects that are incongruent with deck's expected value
-                mismatch_old_candidates = []
+                var mismatch_old_candidates = []
                 for (var i = 0; i < old_candidates.length; i++) {
-                    candidate_i = old_candidates[i];
-                    candidate_value = old_trial_tracking[candidate_i]['value'];
-                    candidate_deck = old_trial_tracking[candidate_i]['deck'];
+                    var candidate_i = old_candidates[i];
+                    var candidate_value = old_trial_tracking[candidate_i]['value'];
+                    var candidate_deck = old_trial_tracking[candidate_i]['deck'];
                     
                     if ( (candidate_deck == curr_lucky_deck && candidate_value < 0.5) || (candidate_deck != curr_lucky_deck && candidate_value > 0.5) ) {
                         mismatch_old_candidates.push(candidate_i);
@@ -412,9 +386,10 @@ var choice = {
                 }
                 // now choose an old object from the candidates
                 // we also want to prioritize low-value objects *if* object values are on average really high
+                var old_object_trial
                 if (array_average(all_outcomes) >= 0.5) {
-                    ind_of_least_value = 0
-                    least_value = 2
+                    var ind_of_least_value = 0
+                    var least_value = 2
                     for (var j = 0; j < old_candidates.length; j++) {
                         if (old_trial_tracking[old_candidates[j]]['value'] < least_value) {
                             least_value = old_trial_tracking[old_candidates[j]]['value']
@@ -458,30 +433,15 @@ var choice = {
                 console.log('Failed to find old object, trial ' + trial_number)
                 temp_data.old_trial = 0
 
-                rand_idx = get_random_index(possible_object_nums) // get a random object
-                temp_data.blue_object = possible_object_nums[rand_idx]
-                possible_object_nums.splice(rand_idx, 1) // remove it from array of possible objects
-                temp_data.blue_value = outcomes[deck_lucks['blue']].shift() // remove first element and its the value
-
-                rand_idx = get_random_index(possible_object_nums)
-                temp_data.orange_object = possible_object_nums[rand_idx]
-                possible_object_nums.splice(rand_idx, 1)
-                temp_data.orange_value = outcomes[deck_lucks['orange']].shift()
+                assign_new_objects()
             }
-           
-        } else { // new/new trial 
-            rand_idx = get_random_index(possible_object_nums) // get a random object
-            temp_data.blue_object = possible_object_nums[rand_idx]
-            possible_object_nums.splice(rand_idx, 1) // remove it from array of possible objects
-            temp_data.blue_value = outcomes[deck_lucks['blue']].shift() // remove first element and its the value
 
-            rand_idx = get_random_index(possible_object_nums)
-            temp_data.orange_object = possible_object_nums[rand_idx]
-            possible_object_nums.splice(rand_idx, 1)
-            temp_data.orange_value = outcomes[deck_lucks['orange']].shift()
+        } else { // new/new trial
+            assign_new_objects()
         }
 
         // Finally, assign the stimuli to right/left and embed
+        var left_stim, right_stim
         if (deck_locs['blue'] == 'left') {
             left_stim = "stimuli/blue/object" + temp_data.blue_object + ".jpg"
             right_stim =  "stimuli/orange/object" + temp_data.orange_object + ".jpg"
@@ -497,10 +457,9 @@ var choice = {
             temp_data.right_value = temp_data.blue_value
             temp_data.right_object = temp_data.blue_object
         }
-        choice.stimulus = "<div style='width: 800px;'>" +
-            "<div style='float: left;'><img src='" + left_stim + "'></img></div>" +
-            "<div style='float: right;'><img src='" + right_stim + "'></img></div>" +
-            "</div>"
+        temp_data.left_stim = left_stim
+        temp_data.right_stim = right_stim
+        choice.stimulus = two_cards_html(left_stim, right_stim)
     },
     on_finish: function(data) {
 
@@ -549,6 +508,7 @@ var choice = {
 
         } else {
             data.deck_chosen = 'no_response'
+            data.outcome = 0
         }
 
         // update the old_trial_tracking variables
@@ -589,76 +549,28 @@ var choice_confirmation = {
             return (params.choice_time - jsPsych.data.get().last(1).values()[0].rt);
         }
     },
-    data: { trial_type: 'confirmation' }
+    on_finish: (data) => { data.trial_type = 'confirmation' }
 };
 
 
-// feedback portion will show the value of the chosen card
+// feedback: the chosen card turns over to show its value; the other card is blank
 var feedback = {
     type: jsPsychHtmlKeyboardResponse,
     stimulus: function () {
         document.body.style.background = "url('stimuli/blank_background.jpg') no-repeat center center";
-
-        var last_trial_earned = jsPsych.data.get().last(2).values()[0].outcome;
-        var left_chosen = jsPsych.data.get().last(2).values()[0].left_chosen;
-        var stim = jsPsych.data.get().last(2).values()[0].stimulus;
-        var choice = jsPsych.data.get().last(2).values()[0].deck_chosen;
-
-        if (deck_locs.blue=='left') {
-            leftImg = "blue/";
-            rightImg = "orange/";
-        } else {
-            leftImg = "orange/";
-            rightImg = "blue/";
+        var last_choice = jsPsych.data.get().filter({ trial_type: 'choice' }).last(1).values()[0]
+        if (last_choice.deck_chosen == 'no_response') {
+            return '<div style="font-size:60px;">Too Slow!</div>'
         }
-
-        if (last_trial_earned == 0) {
-            imgVal = "0.jpg"
-        } else if (last_trial_earned == 0.2) {
-            imgVal = "20.jpg"
-        } else if (last_trial_earned == 0.4) {
-            imgVal = "40.jpg"
-        } else if (last_trial_earned == 0.6) {
-            imgVal = "60.jpg"
-        } else if (last_trial_earned == 0.8) {
-            imgVal = "80.jpg"
-        } else if (last_trial_earned == 1) {
-            imgVal = "1.jpg"
-        }
-
-        stim_array = stim.split('stimuli/')
-        out_stim = stim_array[0]
-        for (i = 1; i < stim_array.length; i++) {
-            imgName = stim_array[i].split('></stimuli')[0]
-            imgNames = imgName.split('.')
-            
-            if (left_chosen) {
-                // only replace the left image
-                if (i == 1) {
-                    out_stim = out_stim + "stimuli/feedback/" + leftImg + imgVal + "'" + '></stimuli' + stim_array[i].split('></stimuli')[1]
-                } else {
-                    out_stim = out_stim + "stimuli/feedback/" + "blank.jpg" + "'" + '></stimuli' + stim_array[i].split('></stimuli')[1]
-                }
-            } else if (choice != "no_response") {
-                // only replace the right image
-                if (i == 2) {
-                    out_stim = out_stim + "stimuli/feedback/" + rightImg + imgVal + "'" + '></stimuli' + stim_array[i].split('></img')[1]
-                } else {
-                    out_stim = out_stim + "stimuli/feedback/" + "blank.jpg" + "'" + '></stimuli' + stim_array[i].split('></img')[1]
-                }
-            } else if (choice == "no_response") {
-                out_stim = '<div style="font-size:60px;">Too Slow!</div>';
-            }
-        }
-        return out_stim
+        var card = "stimuli/feedback/" + last_choice.deck_chosen + "/" + feedback_image(last_choice.outcome)
+        var blank = "stimuli/feedback/blank.jpg"
+        return last_choice.left_chosen ? two_cards_html(card, blank) : two_cards_html(blank, card)
     },
     choices: [],
     trial_duration: params.feedback_time,
-    data: function () {
-        return {
-            trial_type: 'feedback',
-            outcome: jsPsych.data.get().last(2).values()[0].outcome
-        }
+    on_finish: function (data) {
+        data.trial_type = 'feedback'
+        data.outcome = jsPsych.data.get().filter({ trial_type: 'choice' }).last(1).values()[0].outcome
     }
 };
 
@@ -667,30 +579,31 @@ var block_break = {
     stimulus:  "<p style='font-size: 150%'><b>Take a break!</b></p>" +
         "<p>Take up to 2 minutes, and press 'Continue' when you're ready to begin again.</p>",
     choices: ['Continue'],
-    trial_duration: [120000],
+    trial_duration: 120000,
     on_finish: function (){
-        // reset reversals for the next block
-        reversals = generate_block_reversals() 
-        // flip deck positions
-        [deck_locs.blue, deck_locs.orange] = [deck_locs.orange, deck_locs.blue]
+        block_number += 1;
+        // swap deck positions for the next block (the reversal schedule runs on across blocks)
+        [deck_locs.blue, deck_locs.orange] = [deck_locs.orange, deck_locs.blue];
     }
 }
 
 var practice_procedure = {
     timeline: [iti, choice, choice_confirmation, feedback],
-    // timeline_variables: [{ stimulus: "", data: {} }]; // jspsych wants this for some reason?
     repetitions: params.n_practice_trials,
 };
 
 var block_procedure = {
     timeline: [iti, choice, choice_confirmation, feedback],
-    // timeline_variables: [{ stimulus: "", data: {} }];
     repetitions: params.n_trials_per_block,
 }
 
+var block_break_if_more = {  // no break after the last block
+    timeline: [block_break],
+    conditional_function: () => block_number < params.n_blocks - 1,
+}
+
 var main_task_procedure = {
-    timeline: [block_procedure, block_break],
-    // timeline_variables: [{ stimulus: "", data: {} }];
+    timeline: [block_procedure, block_break_if_more],
     repetitions: params.n_blocks
 }
 
@@ -701,19 +614,19 @@ var debrief_block = {
     type: jsPsychHtmlButtonResponse,
     stimulus: function () {
         
+        // practice trials were relabelled (e.g. 'feedback_practice'), so these are main-task trials only
         var feedback_trials = jsPsych.data.get().filter({ trial_type: 'feedback' });
-        bonus = feedback_trials.select('outcome').sum() * params.bonus_downweighting, 2
-        bonus = Math.min(bonus, params.max_bonus).toFixed(2)
+        bonus = Math.min(feedback_trials.select('outcome').sum() * params.bonus_downweighting, params.max_bonus)
 
         var choice_trials = jsPsych.data.get().filter({ trial_type: 'choice' });
-        var choice_trials_old = choice_trials.filter({old_trial: 1})
+        var choice_trials_old = choice_trials.filter({old_trial: 1}).filterCustom(t => t.deck_chosen != 'no_response')
         var choice_trials_old_optimal = choice_trials_old.filter({optimal_old_choice: 1})
         rt = Math.round(choice_trials.select('rt').mean());
-        accuracy = Math.round(choice_trials_old_optimal.count() / choice_trials_old.count() * 100)
+        accuracy = choice_trials_old.count() ? Math.round(choice_trials_old_optimal.count() / choice_trials_old.count() * 100) : 0
 
         time_elapsed = (jsPsych.data.getLastTrialData().values()[0].time_elapsed / 1000 / 60).toFixed(2)
 
-        return "<p>You earned a total bonus of <b>$" + bonus + "</b>!</p>" +
+        return "<p>You earned a total bonus of <b>$" + bonus.toFixed(2) + "</b>!</p>" +
             "<p>Your average response time was " + rt + "ms.</p>" +
             "<p>You correctly remembered " + accuracy + "% of repeated images."
     },
@@ -723,8 +636,8 @@ var debrief_block = {
         data.params = params
         data.trial_type = 'summary'
         data.experimental_duration = time_elapsed
-        data.bonus = bonus
-        data.total_payment = bonus + params.base_pay
+        data.bonus = bonus.toFixed(2)
+        data.total_payment = (bonus + params.base_pay).toFixed(2)
         data.mean_rt = rt
         data.accuracy = accuracy
         data.experiment_id = experiment_id
@@ -743,16 +656,20 @@ var end_screen = {
     stimulus: '<p>Thank you for completing the experiment! Press any key to be redirected back to Prolific.</p>',
     response_ends_trial: true,
     on_finish: function() {
-        window.location = params.prolific_redirect_link
+        if (jsPsych.data.getURLVariable('simulate') !== '1') window.location = params.prolific_redirect_link
     }
 }
 
-const save_data = {
+// online: save to DataPipe (params.datapipe_experiment_id); locally: download the data as a CSV
+const save_data = params.local ? {
+    type: jsPsychCallFunction,
+    func: () => jsPsych.data.get().localSave('csv', filename),
+} : {
     type: jsPsychPipe,
     action: "save",
-    experiment_id: "TJB5utBxDQPm",
+    experiment_id: params.datapipe_experiment_id,
     filename: filename,
-    data_string: ()=>jsPsych.data.get().csv()
+    data_string: () => jsPsych.data.get().csv()
 };
 
 
@@ -771,19 +688,16 @@ images = [
     'stimuli/blank_background.jpg'
 ]
 // card images
-for (var i = 1; i <= 665; i++) {
+for (var i = 1; i <= params.n_objects; i++) {
     images.push('stimuli/blue/object' + i + '.jpg')
     images.push('stimuli/orange/object' + i + '.jpg')
-    // images.push('stimuli/no_deck/object' + i + '.jpg')
 }
 // feedback images
-vals = ["0.jpg", "20.jpg", "40.jpg", "60.jpg", "80.jpg", "1.jpg"];
-for (var i = 0; i < vals.length; i++) {
-    images.push('stimuli/feedback/blue/'+vals[i])
-    images.push('stimuli/feedback/orange/'+vals[i])
-    //images.push('stimuli/feedback/no_deck/'+vals[i])
-    images.push('stimuli/feedback/blank.jpg')
+for (const v of params.possible_outcomes) {
+    images.push('stimuli/feedback/blue/' + feedback_image(v))
+    images.push('stimuli/feedback/orange/' + feedback_image(v))
 }
+images.push('stimuli/feedback/blank.jpg')
 var preload_images = {
     type: jsPsychPreload,
     images: images
@@ -808,4 +722,9 @@ timeline.push(
     fullscreen_close,
     end_screen
 )
-jsPsych.run(timeline)
+// add ?simulate=1 to the URL to run the whole experiment with simulated responses (for testing)
+if (jsPsych.data.getURLVariable('simulate') === '1') {
+    jsPsych.simulate(timeline, 'data-only')
+} else {
+    jsPsych.run(timeline)
+}

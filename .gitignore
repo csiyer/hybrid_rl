@@ -1,0 +1,12 @@
+**.DS_Store**
+**__pycache__**
+/archive*
+.claude/
+CLAUDE.md
+docs/CHANGELOG.md
+
+fmri_analysis/data/*
+fmri_analysis/figures/*
+!fmri_analysis/figures/*.png
+task/stimuli/*
+*files_to_ginsburg.txt*

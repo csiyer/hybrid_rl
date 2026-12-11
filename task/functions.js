@@ -1,22 +1,13 @@
-/* Helper functions  */ 
-
+/* Helper functions */
 
 /* Generic helpers */
 
-function pad(number, length) {
-    var str = '' + number;
-    while (str.length < length) {
-        str = '0' + str;
-    }
-    return str;
-}
-
-function random_int_from_interval(min, max) { // min and max included 
-    return Math.floor(Math.random() * (max - min + 1) + min);
+function random_int_from_interval(min, max) { // min and max included
+    return Math.floor(Math.random() * (max - min + 1) + min)
 }
 
 function get_random_index(arr) {
-    return Math.floor(Math.random()*arr.length)
+    return Math.floor(Math.random() * arr.length)
 }
 
 function array_random_sample(arr) {
@@ -24,87 +15,58 @@ function array_random_sample(arr) {
 }
 
 function array_shuffle(arr) {
-    for (let i = arr.length - 1; i > 0; i--) { 
+    for (let i = arr.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
-        const temp = arr[i];
-        arr[i] = arr[j];
-        arr[j] = temp;
+        [arr[i], arr[j]] = [arr[j], arr[i]]
     }
     return arr
 }
 
 function array_average(arr) {
-    return arr.reduce((a, b) => a + b) / arr.length;
+    return arr.length ? arr.reduce((a, b) => a + b) / arr.length : 0
 }
-
-// function array_equals(a, b) {
-//     return Array.isArray(a) &&
-//         Array.isArray(b) &&
-//         a.length === b.length &&
-//         a.every((val, index) => val === b[index]);
-// }
-
-// function swap(two_value_array) {
-//     let temp = two_value_array[0];
-//     two_value_array[0] = two_value_array[1];
-//     two_value_array[1] = temp;
-//     return two_value_array
-// }
 
 /* Task-specific helpers */
 
 function get_iti() {
     if (params.exponential_iti) {
-        const sample = -params.exponential_iti_mean * Math.log(Math.random());
-        return Math.max(sample, params.sexponential_iti_min );
-    } else {
-        return params.iti
+        const sample = -params.exponential_iti_mean * Math.log(Math.random())
+        return Math.max(sample, params.exponential_iti_min)
     }
+    return params.iti
 }
 
-function generate_block_reversals() {
-    var reversals = []
-    var trial_count = 0
-    while (trial_count < params.n_trials_per_block) {
-        var next_rev = random_int_from_interval(params.reversal_time_min, params.reversal_time_max)
-        trial_count += next_rev
+// trial numbers (counted from the start of the sequence) at which the lucky deck switches
+function generate_reversals(n_trials) {
+    const reversals = []
+    let trial_count = 0
+    while (true) {
+        trial_count += random_int_from_interval(params.reversal_time_min, params.reversal_time_max)
+        if (trial_count >= n_trials) break
         reversals.push(trial_count)
     }
     return reversals
 }
 
-
-function generate_outcomes() {
-    // this function takes a list of how many of each outcome, and a list of the possible outcomes
-    // e.g., dist=[1,2], values=[0.2,0.4] --> [0.2,0.4,0.4]
-
-    luckydist = params.lucky_outcome_dist // [2, 3, 4, 5, 6, 7];
-    unluckydist = params.unlucky_outcome_dist // [7, 6, 5, 4, 3, 2];
-    possible_outcomes = params.possible_outcomes // [0, 0.2, 0.4, 0.6, 0.8, 1]
-    function gen_outcomes_helper(dist, values) {
-        let o = values.map((val, i) => Array(dist[i]).fill(val))
-        return array_shuffle( o.flat() )
-    }
-    return {
-        'lucky': gen_outcomes_helper(luckydist, possible_outcomes), 
-        'unlucky': gen_outcomes_helper(luckydist, possible_outcomes)
-    }
+// shuffled card values for each deck, e.g. dist = [1, 2], values = [0.2, 0.4] -> [0.4, 0.2, 0.4]
+function generate_deck_outcomes(luck) {
+    const dist = (luck === 'lucky') ? params.lucky_outcome_dist : params.unlucky_outcome_dist
+    return array_shuffle(params.possible_outcomes.map((val, i) => Array(dist[i]).fill(val)).flat())
 }
 
-function sample_random_stim(blue_orange, possible_objects) {
+function generate_outcomes() {
+    return { lucky: generate_deck_outcomes('lucky'), unlucky: generate_deck_outcomes('unlucky') }
+}
 
-    var stim_id = random_int_from_interval(1,665)
-    if (blue_orange == 'blue') {
-        var stim_path = './stimuli/blue/object' + stim_id + '.jpg'
-    } else if (blue_orange == 'orange') {
-        var stim_path = './stimuli/orange/object' + stim_id + '.jpg'
-    } else {
-        var stim_path = './stimuli/no_deck/object' + stim_id + '.jpg'
-    }
+// file name of the feedback card for a value, e.g. 0.4 -> '40.jpg'
+function feedback_image(value) {
+    return { 0: '0.jpg', 0.2: '20.jpg', 0.4: '40.jpg', 0.6: '60.jpg', 0.8: '80.jpg', 1: '1.jpg' }[value]
+}
 
-    if (stims_to_exclude.includes(stim_path)) {
-        return sample_random_stim(blue_orange, stims_to_exclude) // try again
-    } else {
-        return stim_path
-    }
+// two cards side by side
+function two_cards_html(left_src, right_src) {
+    return "<div style='width: 800px;'>" +
+        "<div style='float: left;'><img src='" + left_src + "'></div>" +
+        "<div style='float: right;'><img src='" + right_src + "'></div>" +
+        "</div>"
 }

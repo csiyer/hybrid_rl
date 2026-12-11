@@ -1,0 +1,5 @@
+# Runs left out of a model's first and subject level, for both pipelines (whitespace-separated: model-prefix  subject  run).
+# A model matches if its name starts with the prefix.
+# Subject 7, run 1 has no old trial where the deck values disfavoured the choice, so the q regressor equals
+# choice_oldt (singular design; only the q contrast is affected, but the whole run is left out).
+model2_memopt 07 1

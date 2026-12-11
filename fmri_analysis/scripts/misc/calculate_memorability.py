@@ -1,4 +1,4 @@
-# docker run --platform linux/amd64 -it --rm -v /Users/chrisiyer:/home bvlc/caffe:cpu /bin/bash
+# docker run --platform linux/amd64 -it --rm -v "$HOME":/home bvlc/caffe:cpu /bin/bash
 # python /home/_Current/lab/code/hybrid_rl/fmri_analysis/scripts/misc/calculate_memorability.py
 
 import caffe
