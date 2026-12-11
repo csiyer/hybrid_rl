@@ -286,8 +286,26 @@ figure{margin:10px 0 16px}figure img{max-width:100%;height:auto;display:block;bo
 button{font:12px -apple-system,sans-serif;border:1px solid var(--line);background:#fff;border-radius:6px;padding:3px 9px;cursor:pointer}button:hover{background:var(--soft)}
 .maprow{display:flex;gap:14px;align-items:center;border-bottom:1px solid var(--soft);padding:2px 0}.maprow .c{width:230px}.maprow .cmd{margin:2px 0}
 dl{display:grid;grid-template-columns:170px 1fr;gap:4px 14px;font-size:13px;margin:8px 0 0}dt{font-weight:600}dd{margin:0;color:#3a3a3c}
+.paper{font-family:"Times New Roman",Times,serif;font-size:12pt;color:#000}.paper .pcap{font-size:12pt;font-weight:bold;margin:18pt 0 4pt}
+.paper table{border-collapse:collapse;font-size:10pt}.paper th,.paper td{text-align:left;padding:1pt 8pt 1pt 0;border:none;color:#000;font-weight:normal}
+.paper tr:first-child th{border-top:1px solid #000;border-bottom:1px solid #000;font-weight:bold}.paper tr:last-child td{border-bottom:1px solid #000}
+.paper td:not(:first-child),.paper th:not(:first-child){white-space:nowrap}.paper tr.subpk td{font-size:10pt;color:#000}.paper tr.subpk td:first-child{padding-left:14pt;font-style:italic}.paper .pnote{font-size:10pt;margin:4pt 0 0}
 @media (max-width:800px){nav{display:none}main{margin-left:0;padding:20px 16px}}
 """
+
+PAPER = [('Table 1. Whole-brain clusters for episodic likelihood at choice (model 1, ep_lik), z &gt; 3.1, cluster p &lt; .05.', 'model1_eplik', 'ep_lik', 'z31'),
+         ('Table 2. Whole-brain clusters for new &gt; old objects at feedback (model 4, new-old), z &gt; 3.1, cluster p &lt; .05.', 'model4_encoding', 'new-old', 'z31'),
+         ('Table 3. Whole-brain clusters for the Q value of the chosen deck (model 3, qchose), z &gt; 2.3, cluster p &lt; .05.', 'model3_values', 'qchose', 'z23')]
+PAPER_NOTE = 'Regions labeled with Harvard-Oxford 25% probability atlas. Indented rows include local peaks in other regions within the cluster.'
+
+def paper_tables():
+    """Tables for the manuscript: Times New Roman (captions 12 pt, tables and notes 10 pt); select and paste into the document."""
+    b = '<p class="note">Formatted for the manuscript. Select a table with its caption and note, copy, and paste into Google Docs.</p><div class="paper">'
+    for cap, mod, c, thr in PAPER:
+        tb = (cluster_table(f'{R}/{mod}', c, thr).replace(' class="t"', '')
+              .replace('Region (Harvard–Oxford)', 'Region').replace('MNI x, y, z', 'Peak MNI (x, y, z)'))
+        b += f'<p class="pcap">{cap}</p>{tb}<p class="pnote">{PAPER_NOTE}</p>'
+    return b + '</div>'
 
 JS = """function cp(b){const t=b.nextElementSibling.textContent;const done=()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy FSLeyes command',1200)};
 if(navigator.clipboard){navigator.clipboard.writeText(t).then(done,()=>fb(t,done))}else fb(t,done)}
@@ -297,7 +315,7 @@ while(el){if(el.tagName==='DETAILS')el.open=true;el=el.parentElement}});"""
 
 def build():
     nav = [('m1', 'Model 1: likelihoods', [('m1a', '1a. Full models'), ('m1b', '1b. Reduced models')]),
-           ('m2', 'Model 2: memory-optimal', []), ('m3', 'Model 3: values', []), ('m4', 'Model 4: encoding', [])]
+           ('m2', 'Model 2: memory-optimal', []), ('m3', 'Model 3: values', []), ('m4', 'Model 4: encoding', []), ('tables', 'Paper tables', [])]
     navh = '<nav><b>Univariate results</b><a href="#methods">Methods</a>' + ''.join(
         f'<a href="#{i}">{t}</a>' + ''.join(f'<a class="sub" href="#{j}">{u}</a>' for j, u in subs) for i, t, subs in nav) + '</nav>'
     P = ['<h1>Univariate results</h1><p class="lead">Hybrid incremental–episodic task. FSL FEAT, FLAME 1 group level, n = 31.</p>']
@@ -326,6 +344,7 @@ def build():
     P.append(section('m4', 'Model 4: encoding <span class="lab">model4_encoding</span>',
         '<p>Feedback when an object is first seen: later episodic use (<code>ep_lik_enc</code>, full model), trials since reversal '
         '(<code>revt</code>, new and old objects) and outcome, with their interactions, centred within run.</p>' + model4()))
+    P.append(section('tables', 'Paper tables', paper_tables()))
     page = (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>Univariate results</title><style>{CSS}</style><script>{JS}</script></head><body>{navh}<main>' + '\n'.join(P) + '</main></body></html>')
     out = os.path.join(OUT_DIR, 'univariate_report.html')
